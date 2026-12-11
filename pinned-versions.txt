@@ -1,0 +1,21 @@
+# Pinned runtime binaries for the ECA Omarchy plugin.
+#
+# eca_setup.sh and eca_install.bb download ONLY the exact versions listed here
+# and refuse to run anything whose SHA-256 does not match.  Nothing is resolved
+# from "latest": the version and digest that get executed are part of the
+# reviewed commit.  New upstream releases reach users only through a plugin
+# update that bumps this file (see tools/update-pins.sh).
+#
+# Format (whitespace separated, one asset per line):
+#   <component> <version> <platform> <sha256 of the downloaded archive>
+#
+# URLs are built in code from fixed github.com release paths:
+#   bb  : https://github.com/babashka/babashka/releases/download/v<version>/babashka-<version>-<platform>.tar.gz
+#   eca : https://github.com/editor-code-assistant/eca/releases/download/<version>/eca-native-<platform>.zip
+#
+# Each digest was cross-checked against (1) the archive we downloaded,
+# (2) the upstream-published .sha256 file, and (3) GitHub's asset `digest`.
+bb  1.13.231 linux-amd64-static   9ab4211e8570044ce0d92521393ee38a15a5acacbf694f9cce98a88c5cdcbfa8
+bb  1.13.231 linux-aarch64-static e8aec8434509c49bc9b608f674a859cbb479ba62e92e70d73016068bfce377a2
+eca 0.178.0  static-linux-amd64   7101f724cefac15c87651b88a38d24fefb10de8bbd3fcd30a0dfebb7f541ecce
+eca 0.178.0  linux-aarch64        29d27c4316b9d527c454224a9fd23cee47c6822f32fa9c4c73c99ed49109afa0

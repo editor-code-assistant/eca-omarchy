@@ -36,12 +36,13 @@
 (println "Loading tests …")
 (load-file (str project-root "/test/eca_workspaces_test.bb"))
 (load-file (str project-root "/test/eca_bridge_test.bb"))
+(load-file (str project-root "/test/pins_test.bb"))
 
 ;; ---- run -------------------------------------------------------------------
 (println "\n========== omarchy-eca test suite ==========\n")
 
 (let [{:keys [fail error]}
-      (t/run-tests 'eca-workspaces-test 'eca-bridge-test)]
+      (t/run-tests 'eca-workspaces-test 'eca-bridge-test 'pins-test)]
   (println)
   (if (= 0 fail error)
     (do (println "✓ All tests passed.") (System/exit 0))

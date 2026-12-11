@@ -10,6 +10,10 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
+# Least privilege by default; the release job below opts in to contents: write.
+permissions:
+  contents: read
+
 jobs:
   # ── lint ──────────────────────────────────────────────────────────────────
   lint:
@@ -18,31 +22,34 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Download Babashka (latest)
+      - name: Download Babashka (pinned, checksum-verified)
         run: |
-          VERSION=$(curl -fsSL https://api.github.com/repos/babashka/babashka/releases/latest \
-            | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
-          ARCHIVE="babashka-${VERSION}-linux-amd64-static.tar.gz"
-          curl -fsSL "https://github.com/babashka/babashka/releases/download/v${VERSION}/${ARCHIVE}" \
+          # Version + SHA-256 come from pinned-versions.txt — the same reviewed
+          # pin the plugin itself installs.
+          read -r VERSION SHA < <(awk '$1=="bb" && $3=="linux-amd64-static" {print $2, $4}' pinned-versions.txt)
+          curl -fsSL --proto '=https' \
+            "https://github.com/babashka/babashka/releases/download/v${VERSION}/babashka-${VERSION}-linux-amd64-static.tar.gz" \
             -o bb.tar.gz
+          echo "${SHA}  bb.tar.gz" | sha256sum --check --strict
           tar -xzf bb.tar.gz bb && chmod +x bb
           ./bb --version
 
-      - name: Download clj-kondo (latest)
+      - name: Download clj-kondo (pinned, checksum-verified)
+        env:
+          KONDO_VERSION: "2026.12.07"
+          KONDO_SHA256: "017d945ab796fc47b72a155d3dd4d5d5377f898d2582a77c356d2a229239138f"
         run: |
-          VERSION=$(curl -fsSL https://api.github.com/repos/clj-kondo/clj-kondo/releases/latest \
-            | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
-          ARCHIVE="clj-kondo-${VERSION}-linux-amd64.zip"
-          curl -fsSL \
-            "https://github.com/clj-kondo/clj-kondo/releases/download/v${VERSION}/${ARCHIVE}" \
+          curl -fsSL --proto '=https' \
+            "https://github.com/clj-kondo/clj-kondo/releases/download/v${KONDO_VERSION}/clj-kondo-${KONDO_VERSION}-linux-amd64.zip" \
             -o clj-kondo.zip
+          echo "${KONDO_SHA256}  clj-kondo.zip" | sha256sum --check --strict
           unzip -q clj-kondo.zip clj-kondo && chmod +x clj-kondo
           ./clj-kondo --version
 
       - name: Lint .bb files with clj-kondo
-        run: ./clj-kondo --lint eca_bridge.bb eca_workspaces.bb --fail-level error
+        run: ./clj-kondo --lint eca_bridge.bb eca_workspaces.bb eca_install.bb eca_notify.bb --fail-level error
 
       - name: Install qmllint
         run: |
@@ -62,15 +69,17 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Download Babashka (latest)
+      - name: Download Babashka (pinned, checksum-verified)
         run: |
-          VERSION=$(curl -fsSL https://api.github.com/repos/babashka/babashka/releases/latest \
-            | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
-          ARCHIVE="babashka-${VERSION}-linux-amd64-static.tar.gz"
-          curl -fsSL "https://github.com/babashka/babashka/releases/download/v${VERSION}/${ARCHIVE}" \
+          # Version + SHA-256 come from pinned-versions.txt — the same reviewed
+          # pin the plugin itself installs.
+          read -r VERSION SHA < <(awk '$1=="bb" && $3=="linux-amd64-static" {print $2, $4}' pinned-versions.txt)
+          curl -fsSL --proto '=https' \
+            "https://github.com/babashka/babashka/releases/download/v${VERSION}/babashka-${VERSION}-linux-amd64-static.tar.gz" \
             -o bb.tar.gz
+          echo "${SHA}  bb.tar.gz" | sha256sum --check --strict
           tar -xzf bb.tar.gz bb && chmod +x bb
           ./bb --version
 
@@ -90,10 +99,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: "omarchy-eca ${{ github.ref_name }}"
           body: |

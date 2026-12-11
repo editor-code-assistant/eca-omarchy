@@ -7,7 +7,11 @@
 # immediately.  It is idempotent: when both binaries already exist it
 # completes in under 100 ms without any network access.
 #
-# Requires only: bash, curl, unzip, tar  (all standard on Arch/Omarchy).
+# Requires only: bash, curl, unzip, tar, sha256sum  (all standard on Arch/Omarchy).
+#
+# SECURITY: only the exact versions pinned in pinned-versions.txt are ever
+# downloaded, and each archive must match its pinned SHA-256 before it is
+# extracted or executed.  Nothing is resolved from "latest" at runtime.
 #
 # Streams one JSON line per step to stdout so the QML UI shows live progress:
 #
@@ -21,12 +25,15 @@
 # Also appends to ~/.cache/omarchy-eca/setup.log.
 set -euo pipefail
 
+PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PINS_FILE="$PLUGIN_DIR/pinned-versions.txt"
 INSTALL_DIR="$HOME/.local/bin"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-eca"
 LOG="$CACHE_DIR/setup.log"
 TMP_DIR="$CACHE_DIR/setup-tmp"
 
 mkdir -p "$INSTALL_DIR" "$CACHE_DIR"
+chmod 700 "$CACHE_DIR" 2>/dev/null || true   # logs may contain workspace paths and server output
 
 # ── JSON helpers (pure bash — no python/jq required) ────────────────────────
 
@@ -77,20 +84,31 @@ eca_platform() {
 
 # ── Download helper ──────────────────────────────────────────────────────────
 
-fetch_json() {   # fetch_json URL → prints response body
-  curl -fsSL --connect-timeout 15 --max-time 30 "$1" 2>>"$LOG"
-}
-
-latest_tag() {   # latest_tag owner/repo → tag name
-  fetch_json "https://api.github.com/repos/$1/releases/latest" \
-    | grep '"tag_name"' | sed 's/.*"\([^"]*\)".*/\1/'
+# pin_lookup component platform → prints "<version> <sha256>" from the
+# reviewed pin file; returns non-zero when there is no matching entry.
+pin_lookup() {
+  [[ -r "$PINS_FILE" ]] || return 1
+  awk -v c="$1" -v p="$2" \
+    '$1 !~ /^#/ && $1 == c && $3 == p { print $2, $4; found = 1; exit } END { exit !found }' \
+    "$PINS_FILE"
 }
 
 download() {     # download URL dest
   log "GET $1"
-  curl -fL --silent --show-error --connect-timeout 30 --max-time 300 \
+  # --proto/--proto-redir keep every hop on HTTPS; the pinned digest is still
+  # the real integrity check.
+  curl -fL --silent --show-error --proto '=https' --proto-redir '=https' \
+       --connect-timeout 30 --max-time 300 \
        --output "$2" "$1" 2>>"$LOG" || die "Download failed: $1"
   [[ -s "$2" ]] || die "Empty download: $1"
+}
+
+verify_sha256() {   # verify_sha256 file expected_sha256 label
+  local actual
+  actual=$(sha256sum "$1" | awk '{print $1}')
+  [[ "$actual" == "$2" ]] \
+    || die "$3 checksum mismatch (expected $2, got $actual) — refusing to execute"
+  log "$3 sha256 verified: $actual"
 }
 
 # ── Version helper ───────────────────────────────────────────────────────────
@@ -120,11 +138,10 @@ find_eca() {
 # ── Install bb ───────────────────────────────────────────────────────────────
 
 install_bb() {
-  local version platform archive url
-  version=$(latest_tag "babashka/babashka") || die "Could not fetch latest Babashka release"
-  version="${version#v}"   # strip leading v if present
-  [[ -n "$version" ]] || die "Could not determine Babashka version"
+  local platform pin version sha archive url
   platform=$(bb_platform)
+  pin=$(pin_lookup bb "$platform") || die "No pinned Babashka for $platform in $PINS_FILE"
+  read -r version sha <<<"$pin"
   archive="babashka-${version}-${platform}.tar.gz"
   url="https://github.com/babashka/babashka/releases/download/v${version}/${archive}"
 
@@ -133,22 +150,9 @@ install_bb() {
     "version" "$version" \
     "message" "Downloading Babashka ${version}…"
 
-  mkdir -p "$TMP_DIR"
+  rm -rf "$TMP_DIR"; mkdir -p "$TMP_DIR"
   download "$url" "$TMP_DIR/bb.tar.gz"
-
-  # Verify checksum before extraction — babashka releases always publish a
-  # companion .sha256 file; a missing checksum is treated as a fatal error so
-  # an unverified binary is never executed.
-  local sha_url="${url}.sha256"
-  local sha
-  sha=$(fetch_json "$sha_url" 2>/dev/null | awk '{print $1}' || true)
-  if [[ -n "$sha" ]]; then
-    echo "$sha  $TMP_DIR/bb.tar.gz" | sha256sum --check --quiet 2>>"$LOG" \
-      || die "Babashka checksum mismatch — download may be corrupted or tampered"
-    log "bb sha256 verified: $sha"
-  else
-    die "Could not fetch Babashka checksum from $sha_url — refusing to execute unverified binary"
-  fi
+  verify_sha256 "$TMP_DIR/bb.tar.gz" "$sha" "Babashka"
 
   tar -xzf "$TMP_DIR/bb.tar.gz" -C "$TMP_DIR" bb
   "$TMP_DIR/bb" --version >>"$LOG" 2>&1 || die "Downloaded bb failed smoke test"
@@ -160,10 +164,10 @@ install_bb() {
 # ── Install eca ──────────────────────────────────────────────────────────────
 
 install_eca() {
-  local version platform url
-  version=$(latest_tag "editor-code-assistant/eca") || die "Could not fetch latest eca release"
-  [[ -n "$version" ]] || die "Could not determine eca version"
+  local platform pin version sha url
   platform=$(eca_platform)
+  pin=$(pin_lookup eca "$platform") || die "No pinned eca for $platform in $PINS_FILE"
+  read -r version sha <<<"$pin"
   url="https://github.com/editor-code-assistant/eca/releases/download/${version}/eca-native-${platform}.zip"
 
   emit_step "downloading" \
@@ -171,21 +175,9 @@ install_eca() {
     "version" "$version" \
     "message" "Downloading ECA ${version}…"
 
-  mkdir -p "$TMP_DIR"
+  rm -rf "$TMP_DIR"; mkdir -p "$TMP_DIR"
   download "$url" "$TMP_DIR/eca.zip"
-
-  # Verify digest before extraction and execution — eca releases publish
-  # a companion .sha256 file for every zip asset.
-  local sha_url="${url}.sha256"
-  local expected_sha
-  expected_sha=$(fetch_json "$sha_url" 2>/dev/null | awk '{print $1}' || true)
-  if [[ -n "$expected_sha" ]]; then
-    echo "$expected_sha  $TMP_DIR/eca.zip" | sha256sum --check --quiet 2>>"$LOG" \
-      || die "eca checksum mismatch — download may be corrupted or tampered"
-    log "eca sha256 verified: $expected_sha"
-  else
-    die "Could not fetch eca checksum from $sha_url — refusing to execute unverified binary"
-  fi
+  verify_sha256 "$TMP_DIR/eca.zip" "$sha" "eca"
 
   unzip -qq -o "$TMP_DIR/eca.zip" -d "$TMP_DIR/eca-extract" 2>>"$LOG" \
     || die "Could not extract eca zip"
@@ -197,8 +189,9 @@ install_eca() {
   # Atomic install: write to .new, verify, rename
   cp "$extracted" "$INSTALL_DIR/eca.new"
   chmod +x "$INSTALL_DIR/eca.new"
-  "$INSTALL_DIR/eca.new" --version >>"$LOG" 2>&1 || die "Downloaded eca binary failed smoke test"
+  "$INSTALL_DIR/eca.new" --version >>"$LOG" 2>&1 || { rm -f "$INSTALL_DIR/eca.new"; die "Downloaded eca binary failed smoke test"; }
   mv "$INSTALL_DIR/eca.new" "$INSTALL_DIR/eca"
+  printf '%s' "$version" > "$CACHE_DIR/managed-eca"   # eca_install.bb may upgrade only binaries we installed
   rm -rf "$TMP_DIR"
   log "Installed eca $version → $INSTALL_DIR/eca"
 }

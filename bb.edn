@@ -5,5 +5,5 @@
   :lint {:doc "Lint .bb files with clj-kondo (requires clj-kondo on PATH)"
          :task (apply clojure.core/exec
                       "clj-kondo"
-                      ["--lint" "eca_bridge.bb" "eca_workspaces.bb"
+                      ["--lint" "eca_bridge.bb" "eca_workspaces.bb" "eca_install.bb" "eca_notify.bb"
                        "--fail-level" "error"])}}}

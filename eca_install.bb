@@ -1,62 +1,72 @@
 #!/usr/bin/env bb
-;; Keeps the bundled eca server binary (bin/eca, next to this script) up to
-;; date with the latest GitHub release.
+;; Upgrades the eca server binary that eca_setup.sh installed
+;; (~/.local/bin/eca) to the version pinned in pinned-versions.txt.
 ;;
-;; The initial binary is committed to the repo by the CI release workflow, so
-;; `omarchy plugin add` delivers a working eca without any network access.
-;; This script runs in the background on every shell start to check for and
-;; apply updates to that bundled binary.
-;;
-;; A stamp file prevents hammering the GitHub API; the check is skipped when
-;; the stamp is < 24h old and the version is current.  Failed updates never
-;; write the stamp, so they retry on next startup.
+;; SECURITY MODEL
+;;   * Nothing is resolved from "latest".  The only version this script will
+;;     ever install is the one in pinned-versions.txt, which ships in the
+;;     reviewed plugin commit together with the SHA-256 of the archive.
+;;   * The archive is hashed and compared to the pinned digest BEFORE it is
+;;     extracted, and nothing downloaded is executed until that check passes.
+;;   * No GitHub API / release-metadata request is made at all.
+;;   * Only a binary that eca_setup.sh itself installed (marker file
+;;     ~/.cache/omarchy-eca/managed-eca) is ever replaced; an eca the user
+;;     installed or configured is left alone.
+;;   * Never downgrades.
 ;;
 ;; Output — single JSON line:
 ;;   {"status":"up-to-date"|"updated"|"failed"|"skipped",
-;;    "current":"0.161.2", "latest":"0.162.0",
-;;    "path":"/path/to/plugin/bin/eca",
-;;    "error":"…"}
+;;    "current":"0.161.2", "latest":"0.178.0", "path":"…/eca", "error":"…"}
 ;;
-;; Usage: bb eca_install.bb [--force]   (--force bypasses the 24h stamp)
+;; Usage: bb eca_install.bb [--force]   (--force ignores the 24h failure backoff)
 (ns eca-install
   (:require [babashka.fs :as fs]
-            [babashka.http-client :as http]
             [babashka.process :as p]
             [cheshire.core :as json]
-            [clojure.string :as str]))
+            [clojure.string :as str])
+  (:import (java.security MessageDigest)))
 
-(def home       (System/getProperty "user.home"))
-;; Derive the plugin dir from this script's own location.
-(def plugin-dir (str (fs/parent (fs/absolutize *file*))))
-;; The bundled binary lives alongside this script in bin/.
-(def bin-dir    (str (fs/path plugin-dir "bin")))
-(def bin-eca    (str (fs/path bin-dir "eca")))
-
-(def cache-dir  (str (fs/path (or (System/getenv "XDG_CACHE_HOME") (str home "/.cache")) "omarchy-eca")))
-(def log-file   (str (fs/path cache-dir "install.log")))
-(def stamp      (str (fs/path cache-dir "last-eca-check")))
-(def tmp-zip    (str (fs/path cache-dir "eca-download.zip")))
-(def tmp-dir    (str (fs/path cache-dir "eca-extract")))
+;; Honour $HOME (as eca_setup.sh does); the JVM property ignores it.
+(def home        (or (System/getenv "HOME") (System/getProperty "user.home")))
+(def plugin-dir  (str (fs/parent (fs/absolutize *file*))))
+(def pins-file   (str (fs/path plugin-dir "pinned-versions.txt")))
+(def bin-eca     (str (fs/path home ".local" "bin" "eca")))
+(def cache-dir   (str (fs/path (or (System/getenv "XDG_CACHE_HOME") (str home "/.cache")) "omarchy-eca")))
+(def log-file    (str (fs/path cache-dir "install.log")))
+(def fail-stamp  (str (fs/path cache-dir "last-eca-failure")))
+(def managed-marker (str (fs/path cache-dir "managed-eca")))
+(def tmp-zip     (str (fs/path cache-dir "eca-download.zip")))
+(def tmp-dir     (str (fs/path cache-dir "eca-extract")))
 
 (def force? (some #{"--force"} *command-line-args*))
 
 ;; ---- logging ---------------------------------------------------------------
 
 (defn log! [& parts]
-  (let [msg (str "[" (java.time.Instant/now) "] " (str/join " " parts) "\n")]
-    (fs/create-dirs cache-dir)
-    (spit log-file msg :append true)))
+  (fs/create-dirs cache-dir)
+  (try (fs/set-posix-file-permissions cache-dir "rwx------") (catch Exception _ nil))
+  (spit log-file (str "[" (java.time.Instant/now) "] " (str/join " " parts) "\n") :append true))
 
-;; ---- platform --------------------------------------------------------------
-
-(defn arch []
-  (str/trim (:out @(p/process ["uname" "-m"] {:out :string :err :string}))))
+;; ---- platform and pins -----------------------------------------------------
 
 (defn platform []
-  (case (arch)
+  (case (str/trim (:out @(p/process ["uname" "-m"] {:out :string :err :string})))
     "x86_64"  "static-linux-amd64"
     "aarch64" "linux-aarch64"
     nil))
+
+(defn read-pin
+  "Returns {:version :sha256} for component/platform from pinned-versions.txt."
+  [component plat]
+  (when (fs/exists? pins-file)
+    (some (fn [line]
+            (let [[c v p sha] (str/split (str/trim line) #"\s+")]
+              (when (and c (not (str/starts-with? c "#"))
+                         (= c component) (= p plat)
+                         (re-matches #"\d+\.\d+\.\d+" (str v))
+                         (re-matches #"[0-9a-f]{64}" (str sha)))
+                {:version v :sha256 sha})))
+          (str/split-lines (slurp pins-file)))))
 
 ;; ---- version helpers -------------------------------------------------------
 
@@ -68,174 +78,121 @@
   (let [av (parse-semver a) bv (parse-semver b)]
     (and av bv (pos? (compare av bv)))))
 
-;; ---- binary checks ---------------------------------------------------------
-
-(defn executable? [f]
-  (and f (fs/regular-file? f) (fs/executable? f)))
-
 (defn current-version []
-  ;; Reads the version of the bundled bin/eca.  Returns nil when not present,
-  ;; not executable, or wrong architecture (e.g. x86_64 binary on aarch64).
-  (when (executable? bin-eca)
+  (when (and (fs/regular-file? bin-eca) (fs/executable? bin-eca))
     (try
       (let [r @(p/process [bin-eca "--version"] {:out :string :err :string})]
         (when (zero? (:exit r))
           (re-find #"\d+\.\d+\.\d+" (:out r))))
       (catch Exception _ nil))))
 
-;; ---- GitHub releases API ---------------------------------------------------
+;; ---- failure backoff -------------------------------------------------------
 
-(def releases-api
-  "https://api.github.com/repos/editor-code-assistant/eca/releases/latest")
-
-(defn fetch-latest-tag []
-  (try
-    (let [resp (http/get releases-api
-                         {:headers {"Accept"     "application/vnd.github.v3+json"
-                                    "User-Agent" "omarchy-eca-plugin"}
-                          :throw false :timeout 15000})]
-      (when (= 200 (:status resp))
-        (:tag_name (json/parse-string (:body resp) true))))
-    (catch Exception e
-      (log! "fetch-latest-tag failed:" (ex-message e))
-      nil)))
-
-;; ---- stamp -----------------------------------------------------------------
-
-(defn stamp-fresh? [current latest]
+(defn backoff? []
   (and (not force?)
-       (fs/exists? stamp)
-       (= current latest)
-       (let [age-ms (- (System/currentTimeMillis) (.lastModified (fs/file stamp)))]
-         (< age-ms (* 24 3600 1000)))))
+       (fs/exists? fail-stamp)
+       (< (- (System/currentTimeMillis) (.lastModified (fs/file fail-stamp)))
+          (* 24 3600 1000))))
 
-(defn touch-stamp! []
-  (fs/create-dirs cache-dir)
-  (spit stamp ""))
-
-;; ---- download and install --------------------------------------------------
-
-(defn download-url [tag]
-  (when-let [plat (platform)]
-    (str "https://github.com/editor-code-assistant/eca/releases/download/"
-         tag "/eca-native-" plat ".zip")))
+;; ---- download and verify ---------------------------------------------------
 
 (defn download! [url dest]
-  ;; Prefer curl — streams directly to disk, handles redirects, clear errors.
   (log! "Downloading" url)
-  (if (fs/which "curl")
-    (let [r @(p/process ["curl" "-fL" "--silent" "--show-error"
-                          "--connect-timeout" "30" "--max-time" "300"
-                          "--output" dest url]
-                        {:out :string :err :string})]
-      (when-not (zero? (:exit r))
-        (throw (ex-info (str "curl failed: " (str/trim (:err r))) {}))))
-    ;; Fallback: babashka.http-client
-    (let [resp (http/get url {:as :bytes :throw false :timeout 300000})]
-      (when-not (= 200 (:status resp))
-        (throw (ex-info (str "Download failed HTTP " (:status resp)) {})))
-      (java.nio.file.Files/write
-       (java.nio.file.Paths/get dest (into-array String []))
-       ^bytes (:body resp)
-       (into-array java.nio.file.StandardOpenOption
-                   [java.nio.file.StandardOpenOption/CREATE
-                    java.nio.file.StandardOpenOption/TRUNCATE_EXISTING]))))
-  (let [size (if (fs/exists? dest) (fs/size dest) 0)]
-    (when (< size 1000000)
-      (throw (ex-info (str "Downloaded file too small (" size " bytes)") {})))))
-
-(defn verify-sha256!
-  "Fetches the published .sha256 companion file for `url` and verifies
-  `file` against it. Throws if the digest cannot be fetched or does not match.
-  This must be called before extracting or executing any downloaded binary."
-  [url file]
-  (log! "Fetching digest" (str url ".sha256"))
-  (let [sha-url  (str url ".sha256")
-        resp     (try (http/get sha-url {:throw false :timeout 15000})
-                      (catch Exception e
-                        (throw (ex-info (str "Could not fetch digest from " sha-url
-                                             ": " (ex-message e)) {}))))
-        expected (do
-                   (when-not (= 200 (:status resp))
-                     (throw (ex-info (str "Digest fetch failed HTTP " (:status resp)
-                                          " — refusing to execute unverified binary") {})))
-                   (some-> (:body resp) str/trim (str/split #"\s+") first))]
-    (when (str/blank? expected)
-      (throw (ex-info (str "Empty digest response from " sha-url) {})))
-    (let [exit (:exit @(p/process ["sha256sum" "--check" "--quiet" "--status"]
-                                   {:in  (str expected "  " file "\n")
-                                    :out :string
-                                    :err :string}))]
-      (when-not (zero? exit)
-        (throw (ex-info (str "sha256 mismatch for " file
-                             " — download may be corrupted or tampered") {}))))
-    (log! "sha256 verified:" expected)))
-
-(defn extract! [zip-path dest-dir]
-  (fs/delete-tree dest-dir)
-  (fs/create-dirs dest-dir)
-  (let [r @(p/process ["unzip" "-qq" "-o" zip-path "-d" dest-dir]
+  (let [r @(p/process ["curl" "-fL" "--silent" "--show-error"
+                        "--proto" "=https" "--proto-redir" "=https"
+                        "--connect-timeout" "30" "--max-time" "300"
+                        "--output" dest url]
                       {:out :string :err :string})]
     (when-not (zero? (:exit r))
-      (throw (ex-info (str "unzip failed: " (str/trim (:err r))) {})))))
+      (throw (ex-info (str "curl failed: " (str/trim (:err r))) {}))))
+  (when (< (if (fs/exists? dest) (fs/size dest) 0) 1000000)
+    (throw (ex-info "Downloaded file too small" {}))))
 
-(defn update-binary! [tag]
-  (let [url (or (download-url tag) (throw (ex-info (str "Unsupported platform: " (arch)) {})))]
-    (fs/create-dirs bin-dir)
-    ;; Download then verify digest before extracting or executing anything.
+(defn sha256-file [file]
+  (let [md  (MessageDigest/getInstance "SHA-256")
+        buf (byte-array 65536)]
+    (with-open [in (java.io.FileInputStream. (str file))]
+      (loop []
+        (let [n (.read in buf)]
+          (when (pos? n) (.update md buf 0 n) (recur)))))
+    (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest md)))))
+
+(defn verify-sha256!
+  "Throws unless `file` hashes to the digest pinned in the reviewed repo."
+  [file expected]
+  (let [actual (sha256-file file)]
+    (when-not (= actual expected)
+      (throw (ex-info (str "sha256 mismatch (expected " expected ", got " actual
+                           ") — refusing to execute") {})))
+    (log! "sha256 verified:" actual)))
+
+(defn update-binary! [plat {:keys [version sha256]}]
+  (let [url (str "https://github.com/editor-code-assistant/eca/releases/download/"
+                 version "/eca-native-" plat ".zip")]
+    (fs/create-dirs (fs/parent bin-eca))
     (download! url tmp-zip)
-    (verify-sha256! url tmp-zip)
-    ;; Extract (zip root contains just `eca`)
-    (extract! tmp-zip tmp-dir)
-    (let [extracted (or (some #(when (= "eca" (fs/file-name %)) (str %))
+    (verify-sha256! tmp-zip sha256)           ; before extract / execute
+    (fs/delete-tree tmp-dir)
+    (fs/create-dirs tmp-dir)
+    (let [r @(p/process ["unzip" "-qq" "-o" tmp-zip "-d" tmp-dir] {:out :string :err :string})]
+      (when-not (zero? (:exit r))
+        (throw (ex-info (str "unzip failed: " (str/trim (:err r))) {}))))
+    (let [extracted (or (some #(when (and (fs/regular-file? %) (= "eca" (fs/file-name %))) (str %))
                               (file-seq (fs/file tmp-dir)))
                         (throw (ex-info "eca binary not found in zip" {})))
-          tmp-bin  (str bin-eca ".new")]
-      ;; Atomically replace: write to a temp path then rename
+          tmp-bin   (str bin-eca ".new")]
       (fs/copy extracted tmp-bin {:replace-existing true})
       (fs/set-posix-file-permissions tmp-bin "rwxr-xr-x")
-      ;; Verify before replacing
       (let [{:keys [exit]} @(p/process [tmp-bin "--version"] {:out :string :err :string})]
         (when-not (zero? exit)
           (fs/delete-if-exists tmp-bin)
           (throw (ex-info "Downloaded binary failed version check" {}))))
       (fs/move tmp-bin bin-eca {:replace-existing true}))
-    ;; Cleanup
     (fs/delete-if-exists tmp-zip)
     (fs/delete-tree tmp-dir)
-    (log! "Updated bin/eca to" tag)))
+    (spit managed-marker version)
+    (log! "Updated" bin-eca "to" version)))
 
 ;; ---- main ------------------------------------------------------------------
 
 (defn -main []
   (fs/create-dirs cache-dir)
-  (let [current (current-version)]
-    (log! "eca_install.bb" (if force? "--force" "") "current=" (or current "none") "bin=" bin-eca)
-    (let [latest (fetch-latest-tag)]
-      (log! "latest=" (or latest "unavailable"))
-      (cond
-        (nil? latest)
-        {:status "skipped" :current current :path bin-eca
-         :error "GitHub API unreachable — will retry next startup"}
+  (let [plat    (platform)
+        pin     (some->> plat (read-pin "eca"))
+        latest  (:version pin)
+        current (current-version)]
+    (log! "eca_install.bb" (if force? "--force" "") "current=" (or current "none")
+          "pinned=" (or latest "none") "bin=" bin-eca)
+    (cond
+      (nil? pin)
+      {:status "skipped" :current current :path bin-eca
+       :error (str "No pinned eca for platform " (or plat "unknown"))}
 
-        (stamp-fresh? current latest)
-        {:status "skipped" :current current :latest latest :path bin-eca}
+      ;; Not ours (user-installed, or setup hasn't run): never overwrite.
+      (not (fs/exists? managed-marker))
+      {:status "skipped" :current current :latest latest :path bin-eca}
 
-        (and current (not (semver> latest current)))
-        (do (touch-stamp!)
-            {:status "up-to-date" :current current :latest latest :path bin-eca})
+      (not current)
+      {:status "skipped" :current current :latest latest :path bin-eca
+       :error "Managed eca binary is missing or not runnable — run setup again"}
 
-        :else
-        (try
-          (update-binary! latest)
-          (touch-stamp!)
-          {:status  (if current "updated" "installed")
-           :current latest :latest latest :path bin-eca}
-          (catch Exception e
-            (log! "Update failed:" (ex-message e))
-            ;; Don't write stamp — retry on next startup.
-            {:status "failed" :current current :latest latest
-             :error (ex-message e)}))))))
+      (not (semver> latest current))
+      {:status "up-to-date" :current current :latest latest :path bin-eca}
+
+      (backoff?)
+      {:status "skipped" :current current :latest latest :path bin-eca
+       :error "Previous upgrade failed — retrying after 24h"}
+
+      :else
+      (try
+        (update-binary! plat pin)
+        (fs/delete-if-exists fail-stamp)
+        {:status "updated" :current latest :latest latest :path bin-eca}
+        (catch Exception e
+          (log! "Update failed:" (ex-message e))
+          (fs/delete-if-exists tmp-zip)
+          (spit fail-stamp "")
+          {:status "failed" :current current :latest latest :error (ex-message e)})))))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (println (json/generate-string
