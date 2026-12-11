@@ -84,9 +84,8 @@ Item {
     status = "starting"
     error = ""
     progressTasks = ({})
-    // Prefer the bb binary bundled in <pluginDir>/bin/bb (committed by CI so
-    // that bb does not need to be installed on the host).  Falls back to the
-    // system bb found via PATH + ~/.local/bin.
+    // Prefer a bb placed in <pluginDir>/bin/bb (dev checkouts); otherwise use
+    // the bb that eca_setup.sh installed in ~/.local/bin (pinned + verified).
     var dir = pluginDir || bridgeScript.replace(/\/[^\/]+$/, "")
     var sh = 'b="$0/bin/bb"; [ -x "$b" ] || b="bb"; ' +
              'PATH="$HOME/.local/bin:$PATH"; exec "$b" "$1" "${@:2}"'
@@ -228,7 +227,16 @@ Item {
       if (c.status !== "running") c.progress = ""
       _touchList(p.chatId, { status: c.status })
       revision++
-      if (c.status === "idle") session.chatActivity(p.chatId)
+      if (c.status === "idle") {
+        session.chatActivity(p.chatId)
+        // The turn ended before the server consumed the steer: send it normally.
+        if (steerPending !== "" && steerChatId === p.chatId) {
+          var pending = steerPending
+          steerPending = ""
+          steerChatId = ""
+          if (p.chatId === currentChatId) sendPrompt(pending)
+        }
+      }
       return
     }
     case "chat/opened": {
@@ -376,6 +384,8 @@ Item {
     switch (content.type) {
     case "text":
       if (role === "user") {
+        // The server echoed a user message: any pending steer has been consumed.
+        if (steerChatId === p.chatId) { steerPending = ""; steerChatId = "" }
         _append(c, { kind: "user", role: role, text: content.text || "", itemId: content.contentId || "" })
         c.lastTextRow = -1
       } else if (c.lastTextRow >= 0 && c.lastTextRow === c.model.count - 1 && c.model.get(c.lastTextRow).role === role) {
@@ -593,6 +603,69 @@ Item {
   function stopPrompt(chatId) {
     var id = chatId || currentChatId
     if (id) notify("chat/promptStop", { chatId: id })
+  }
+
+  // ---- steering -----------------------------------------------------------
+  // While a prompt is running, a new message is injected at the next LLM turn
+  // boundary (chat/promptSteer) instead of being queued behind the turn.
+  // One steer is pending at a time; sending another replaces it with the
+  // combined text.  If the turn ends first the server never consumes it, so
+  // the pending text is sent as an ordinary prompt (as the protocol advises).
+  property string steerPending: ""
+  property string steerChatId: ""
+
+  function steerPrompt(text) {
+    var message = String(text || "").trim()
+    var chatId = currentChatId
+    if (message === "" || status !== "ready" || !chatId) return false
+    var c = chats[chatId]
+    if (!c || c.status !== "running") return sendPrompt(message)
+    if (steerPending !== "" && steerChatId === chatId) {
+      notify("chat/promptSteerRemove", { chatId: chatId })
+      message = steerPending + "\n\n" + message
+    }
+    steerPending = message
+    steerChatId = chatId
+    notify("chat/promptSteer", { chatId: chatId, message: message })
+    return true
+  }
+
+  function removeSteer() {
+    if (steerPending === "") return
+    notify("chat/promptSteerRemove", { chatId: steerChatId })
+    steerPending = ""
+    steerChatId = ""
+  }
+
+  // ---- fork / rollback ----------------------------------------------------
+  // Both act on a user message's contentId (the `itemId` of its row).
+
+  function forkChat(contentId) {
+    var chatId = currentChatId
+    if (!chatId || !contentId) return
+    request("chat/fork", { chatId: chatId, contentId: contentId }, function(res) {
+      if (!res || !res.chatId) { session.message("warning", "Could not fork: message not found"); return }
+      // The server opens the new chat and streams the kept messages itself.
+      var nc = ensureChat(res.chatId)
+      nc.loaded = true
+      currentChatId = res.chatId
+      revision++
+      refreshChatList()
+    }, function(err) {
+      session.message("error", "chat/fork: " + (err.message || "failed"))
+    })
+  }
+
+  // Removes the message and everything after it from the chat history.  Only
+  // the conversation is rolled back — files touched by tools are left alone.
+  function rollbackTo(contentId) {
+    var chatId = currentChatId
+    if (!chatId || !contentId) return
+    request("chat/rollback", { chatId: chatId, contentId: contentId, include: ["messages"] }, function(res) {
+      if (res && res.error) session.message("warning", "Rollback failed: " + (res.error.message || res.error.code))
+    }, function(err) {
+      session.message("error", "chat/rollback: " + (err.message || "failed"))
+    })
   }
 
   function approveToolCall(chatId, toolCallId, remember) {

@@ -18,6 +18,11 @@ directly, so you can chat with ECA from the bar without an editor.
 - Server questions (`chat/askQuestion`, e.g. `/login` flows): pick an option,
   type an answer, or cancel.
 - Chat history (`chat/list` / `chat/open`): resume, delete, start a new chat.
+- Steering: send a message while ECA is working and it is injected at the next
+  turn boundary (`chat/promptSteer`); a pending steer can be removed, and is
+  sent as a normal prompt if the turn ends first.
+- Fork a chat from any of your messages, or roll the conversation back to it
+  (rollback drops the messages only — files changed by tools are not reverted).
 - Model, agent (code / plan / custom), variant and trust selectors.
 - Server-side `/commands` (`/login`, `/init`, `/compact`, `/doctor`, …) work
   because the prompt goes straight to the server.
@@ -29,10 +34,12 @@ directly, so you can chat with ECA from the bar without an editor.
 
 ## Install
 
-Requirements: Omarchy shell and the `eca` binary (`eca` on `PATH`, the copy
-eca-emacs downloads, or configured in the widget settings).
+Requirements: Omarchy shell, plus `curl`, `unzip`, `tar` and `sha256sum` (all
+standard on Omarchy). Nothing else needs to be pre-installed: if `eca` is not
+already on your machine (`PATH`, the copy eca-emacs downloads, or the path set
+in the widget settings) the plugin installs the pinned release described under
+[Security](#security-and-supply-chain).
 
-`bb` (Babashka) is **not required** — the plugin ships a pre-built `bin/bb`
 ### From git (the only way end users need)
 
 ```bash
@@ -40,9 +47,10 @@ omarchy plugin add https://github.com/<user>/omarchy-eca.git --enable
 ```
 
 Omarchy clones the repo, validates the manifest, and enables the bar widget.
-On first use the plugin automatically downloads `bb` (Babashka) and the `eca`
-server to `~/.local/bin/` and shows progress in the widget status line.
-Nothing needs to be pre-installed.
+On first use the plugin downloads `bb` (Babashka) and the `eca` server to
+`~/.local/bin/` — the exact versions pinned in `pinned-versions.txt`, each
+verified against a SHA-256 committed in this repo — and shows progress in the
+widget status line.
 
 To update:
 
@@ -71,22 +79,24 @@ a stable installed copy independent of the checkout, or if you hit a validation
 issue with the symlink.
 
 `bin/bb` is copied alongside the plugin files if present in copy mode. In symlink
-mode it is used directly from the checkout. If absent (fresh checkout before a CI
-release) a system `bb` is used as a fallback.
+mode it is used directly from the checkout. If absent, the pinned `bb` that
+`eca_setup.sh` installs in `~/.local/bin` (or any `bb` on `PATH`) is used.
 
-### Releasing a new version
+### Updating the bundled binaries (maintainers)
+
+Users never follow "latest": new `bb` / `eca` versions reach them only through a
+plugin update that bumps `pinned-versions.txt`.
 
 ```bash
-# Bump the version in manifest.json, then:
-git tag v0.2.0 && git push --tags
+tools/update-pins.sh                       # latest bb and eca
+tools/update-pins.sh --eca 0.179.0         # specific version
+git diff pinned-versions.txt               # review, then commit
 ```
 
-The GitHub Actions workflow (`.github/workflows/release.yml`) will:
-1. Resolve the latest stable Babashka release.
-2. Download the static `linux-amd64` binary and verify its SHA-256 checksum.
-3. Smoke-test both `.bb` scripts.
-4. Commit the binary to `bin/bb` in the repo.
-5. Create a GitHub release with `bin/bb` attached as an asset.
+The script downloads each archive and requires its SHA-256 to match both the
+upstream-published `.sha256` file and GitHub's release-asset digest before
+writing the pin. Releasing the plugin itself is just a version bump in
+`manifest.json` and a `v*` tag; CI lints, tests and creates the GitHub release.
 
 Changes to the `IpcHandler` functions need `omarchy-restart-shell` to show up,
 because Quickshell keeps the first registration of an IPC target.
@@ -124,6 +134,24 @@ omarchy-shell eca status                # JSON
 
 ECA itself is configured as usual (`~/.config/eca/config.json`, `/login`); see
 the [ECA docs](https://eca.dev/config/introduction/).
+
+## Security and supply chain
+
+What the plugin does on your machine, so it can be reviewed:
+
+| Capability | Where | Scope |
+|---|---|---|
+| Downloads and runs binaries | `eca_setup.sh`, `eca_install.bb` | Only the exact versions in `pinned-versions.txt`, from fixed `github.com` release URLs over HTTPS. The archive's SHA-256 must equal the pinned digest **before** it is extracted or executed; a mismatch or missing pin aborts. No "latest" lookups, no GitHub API calls, no checksum fetched from the same release as the binary. |
+| Writes to `~/.local/bin` | `eca_setup.sh` | `bb` and `eca`, only when not already found. `eca_install.bb` only ever upgrades an `eca` that setup itself installed (marker `~/.cache/omarchy-eca/managed-eca`), never downgrades, and never touches one you installed. |
+| Spawns `eca server` | `eca_bridge.bb` | One per workspace, as your user, in that folder. It is the ECA agent: what it may do is governed by ECA's own config and the tool-approval prompts shown in the chat. |
+| Desktop notifications | `eca_notify.bb` | Speaks D-Bus directly; text is passed on stdin, never in argv or the environment, and is markup-escaped. |
+| Clipboard | `ChatView.qml` | `wl-copy`, text on stdin, only when you press a copy button. |
+| Opens links | `ChatView.qml` | `xdg-open` after you click a link, and only for `http(s):` / `mailto:`. |
+| Local files | `~/.cache/omarchy-eca/` (mode `0700`), `~/.local/state/omarchy-eca/` | Logs, the managed-eca marker, recent workspaces. |
+| IPC | `omarchy-shell eca …` | Any process running as your user can send prompts or approve tool calls through the shell's IPC — the same trust boundary as your session. |
+
+The plugin makes no network requests of its own beyond those downloads; chat
+traffic is `eca server`'s, using the providers you configure in ECA.
 
 ## How it works
 

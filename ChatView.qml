@@ -49,15 +49,25 @@ Item {
     if (!session) return
     var text = composer.text
     if (text.trim() === "") return
-    if (session.sendPrompt(text)) {
+    // While ECA is working, a new message steers the running turn instead of
+    // being queued behind it.
+    var ok = working ? session.steerPrompt(text) : session.sendPrompt(text)
+    if (ok) {
       composer.text = ""
       transcript.stick = true
     }
   }
 
+  // Links come from model output and server content, so only hand plain web
+  // and mail links to xdg-open — never file:, custom-scheme handlers, etc.
+  // Passed after "--" so a value can never be parsed as an option.
   function openUrl(url) {
-    if (!url) return
-    Quickshell.execDetached(["xdg-open", String(url)])
+    var u = String(url || "").trim()
+    if (!/^(https?|mailto):/i.test(u)) {
+      console.warn("eca: refusing to open non-web link:", u.substring(0, 80))
+      return
+    }
+    Quickshell.execDetached(["xdg-open", "--", u])
   }
 
   // Pipe text to wl-copy via stdin — content never appears in argv
@@ -138,6 +148,7 @@ Item {
 
   function escapeHtml(s) {
     return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+                    .replace(/"/g, "&quot;").replace(/'/g, "&#39;")
   }
 
   // Unified diff -> coloured monospace HTML.
@@ -510,6 +521,30 @@ Item {
       }
     }
 
+    // ---- pending steer ----------------------------------------------------
+    RowLayout {
+      Layout.fillWidth: true
+      spacing: Style.space(6)
+      visible: !!view.session && view.session.steerPending !== ""
+
+      Text {
+        text: "󰒊"
+        color: view.accent
+        font.family: view.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+      Text {
+        Layout.fillWidth: true
+        textFormat: Text.PlainText
+        text: view.session ? ("Steering at next turn: " + view.session.steerPending.replace(/\s+/g, " ")) : ""
+        color: view.dim
+        font.family: view.fontFamily
+        font.pixelSize: Style.font.caption
+        elide: Text.ElideRight
+      }
+      Chip { text: "Remove"; onClicked: { if (view.session) view.session.removeSteer(); view.focusComposer() } }
+    }
+
     // ---- composer ---------------------------------------------------------
     Rectangle {
       Layout.fillWidth: true
@@ -534,7 +569,8 @@ Item {
           font.family: view.fontFamily
           font.pixelSize: Style.font.body
           placeholderText: !view.session ? "Choose a workspace first"
-            : (view.ready ? "Ask ECA…  (Enter to send, Shift+Enter for a new line, / for commands)" : "Waiting for the ECA server…")
+            : (view.working ? "Steer ECA…  (Enter sends it at the next turn boundary)"
+            : view.ready ? "Ask ECA…  (Enter to send, Shift+Enter for a new line, / for commands)" : "Waiting for the ECA server…")
           placeholderTextColor: view.dim
           background: null
           enabled: !!view.session
@@ -850,8 +886,12 @@ Item {
   Component {
     id: userRow
     Item {
+      id: userItem
       property var row: null
-      implicitHeight: userBubble.height
+      property bool confirmRollback: false
+      readonly property bool actionable: !!row && !!row.itemId && !view.working
+      implicitHeight: userBubble.height + (userActions.visible ? userActions.height + Style.space(2) : 0)
+      HoverHandler { id: userHover; onHoveredChanged: if (!hovered) userItem.confirmRollback = false }
       // Natural (unwrapped) width of the message, to size the bubble.
       Text {
         id: userMeasure
@@ -883,6 +923,30 @@ Item {
           color: view.foreground
           font.family: view.fontFamily
           font.pixelSize: Style.font.body
+        }
+      }
+
+      // Fork / rollback: only on messages the server gave a contentId, and not
+      // while a turn is running.
+      Row {
+        id: userActions
+        anchors.right: parent.right
+        anchors.top: userBubble.bottom
+        anchors.topMargin: Style.space(2)
+        spacing: Style.space(6)
+        visible: userItem.actionable && (userHover.hovered || userItem.confirmRollback)
+
+        Chip {
+          text: "Fork"
+          onClicked: view.session.forkChat(userItem.row.itemId)
+        }
+        Chip {
+          text: userItem.confirmRollback ? "Confirm: drop this and later messages" : "Rollback"
+          highlighted: userItem.confirmRollback
+          onClicked: {
+            if (userItem.confirmRollback) { userItem.confirmRollback = false; view.session.rollbackTo(userItem.row.itemId) }
+            else userItem.confirmRollback = true
+          }
         }
       }
     }
@@ -1003,7 +1067,7 @@ Item {
             visible: !!tool.details && tool.details.type === "fileChange"
             textFormat: Text.RichText
             text: tool.details && tool.details.type === "fileChange"
-              ? "<span style=\"color:" + view.addColor + "\">+" + tool.details.linesAdded + "</span> <span style=\"color:" + view.delColor + "\">-" + tool.details.linesRemoved + "</span>"
+              ? "<span style=\"color:" + view.addColor + "\">+" + (Number(tool.details.linesAdded) || 0) + "</span> <span style=\"color:" + view.delColor + "\">-" + (Number(tool.details.linesRemoved) || 0) + "</span>"
               : ""
             font.family: view.fontFamily
             font.pixelSize: Style.font.caption

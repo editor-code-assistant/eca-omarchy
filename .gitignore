@@ -11,3 +11,7 @@ bin/eca
 
 # Local development scratch
 .env
+
+# Emacs lock/autosave files
+#*#
+.#*

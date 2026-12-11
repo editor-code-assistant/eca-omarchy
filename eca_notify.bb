@@ -18,14 +18,27 @@
 ;; ---- inputs (one JSON line on stdin) ----------------------------------------
 
 (def input      (json/parse-string (read-line) true))
-(def summary    (or (:summary input) ""))
-(def body       (or (:body    input) ""))
-(def timeout-ms (int (or (:timeout input) 6000)))
+
+;; Notification daemons render a subset of HTML in the body (<b>, <i>, <a href>,
+;; <img>).  Summary/body carry model and server text, so neutralise markup and
+;; bound the size rather than letting the content inject links or images.
+(defn plain [s max-len]
+  (let [s (-> (str s)
+              (str/replace "&" "&amp;")
+              (str/replace "<" "&lt;")
+              (str/replace ">" "&gt;"))]
+    (if (> (count s) max-len) (str (subs s 0 max-len) "…") s)))
+
+(def summary    (plain (:summary input) 200))
+(def body       (plain (:body    input) 2000))
+(def timeout-ms (int (min 60000 (max 0 (or (:timeout input) 6000)))))
 
 (defn sock-path ^String []
-  (-> (or (System/getenv "DBUS_SESSION_BUS_ADDRESS") "")
-      (str/replace #"^.*unix:path=" "")
-      (str/replace #",.*$" "")))
+  (let [addr (or (System/getenv "DBUS_SESSION_BUS_ADDRESS") "")]
+    (if-let [m (re-find #"unix:path=([^,]+)" addr)]
+      (second m)
+      ;; Default systemd/logind session-bus location.
+      (str "/run/user/" (.trim (slurp (.getInputStream (.start (ProcessBuilder. ["/usr/bin/id" "-u"]))))) "/bus"))))
 
 ;; ---- socket I/O -------------------------------------------------------------
 
@@ -124,7 +137,7 @@
 (defn hex-of-uid ^String []
   ;; D-Bus EXTERNAL auth data is the uid decimal string hex-encoded as ASCII.
   ;; e.g. uid=1000 -> "1000" -> bytes [0x31 0x30 0x30 0x30] -> "31303030"
-  (let [uid (.trim (slurp (.getInputStream (-> (ProcessBuilder. ["id" "-u"]) .start))))]
+  (let [uid (.trim (slurp (.getInputStream (-> (ProcessBuilder. ["/usr/bin/id" "-u"]) .start))))]
     (apply str (map #(format "%02x" %) (.getBytes uid "UTF-8")))))
 
 (let [addr (UnixDomainSocketAddress/of (sock-path))

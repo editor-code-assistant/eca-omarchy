@@ -95,6 +95,8 @@
 (defn log-file []
   (let [dir (fs/path (or (System/getenv "XDG_CACHE_HOME") (str home "/.cache")) "omarchy-eca")]
     (fs/create-dirs dir)
+    ;; server.log holds eca's stderr (workspace paths, errors): keep it private.
+    (try (fs/set-posix-file-permissions dir "rwx------") (catch Exception _ nil))
     (str (fs/path dir "server.log"))))
 
 (defn -main []

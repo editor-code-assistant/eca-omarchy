@@ -18,8 +18,8 @@ Item {
   readonly property string pluginDir: decodeURIComponent(String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "")).replace(/\/$/, "")
 
   // Build a command that runs a .bb script, preferring the bb binary bundled
-  // in bin/ (committed by CI so bb need not be installed on the host machine).
-  // Falls back to system bb found via PATH, the same way the original code did.
+  // in bin/ if one was placed there (dev checkouts), else the pinned bb that
+  // eca_setup.sh installed in ~/.local/bin (or any bb on PATH).
   //
   //   bbCmd(script, args...)  ->  string[]  suitable for Process.command
   //
@@ -43,8 +43,8 @@ Item {
   //      Streams JSON lines so the UI can show live download progress.
   //      Runs once per session; takes <100ms when both binaries are already installed.
   //   2. eca_install.bb (bb) — background update check after setup completes.
-  //      Compares current eca version against the latest GitHub release and
-  //      updates ~/.local/bin/eca if a newer version is available.
+  //      Upgrades ~/.local/bin/eca to the version pinned in pinned-versions.txt
+  //      (SHA-256 verified), but only if setup installed it and it is older.
   //
   // ecaInstallStatus: "" | "checking" | "installing" | "ready" | "failed"
   property string ecaInstallStatus: ""

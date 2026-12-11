@@ -45,7 +45,7 @@ is_enabled() {
   [[ -f "$shell_json" ]] || return 1
   python3 -c "
 import json, sys
-d = json.load(open('$shell_json'))
+d = json.load(open(sys.argv[1]))
 # Check plugins list (services / overlays / panels)
 for p in d.get('plugins', []):
     if p.get('id') in ('eca', 'editor-code-assistant.eca-omarchy'):
@@ -56,7 +56,7 @@ for section in d.get('bar', {}).get('layout', {}).values():
         if w.get('id') in ('eca', 'editor-code-assistant.eca-omarchy'):
             sys.exit(0)
 sys.exit(1)
-" 2>/dev/null
+" "$shell_json" 2>/dev/null
 }
 
 bb_ok() {
@@ -66,11 +66,11 @@ bb_ok() {
 warn_if_no_bb() {
   if ! bb_ok; then
     echo "warning: babashka (bb) not found and bin/bb not present." >&2
-    echo "         Push a release tag to trigger CI, which populates bin/bb and bin/eca." >&2
-    echo "         The plugin will not function until bb is available." >&2
+    echo "         The plugin downloads a pinned, checksum-verified bb on first use" >&2
+    echo "         (eca_setup.sh); or install babashka yourself." >&2
   fi
   if [[ ! -x "$src/bin/eca" ]]; then
-    echo "note: bin/eca not present — eca_install.bb will download it on first run." >&2
+    echo "note: bin/eca not present — eca_setup.sh installs the pinned eca to ~/.local/bin on first run." >&2
   fi
 }
 
@@ -81,7 +81,14 @@ do_symlink() {
     echo "Already symlinked: $dest -> $src"
     return 0
   fi
-  rm -rf "$dest"
+  if [[ -L "$dest" ]]; then
+    rm "$dest"
+  elif [[ -e "$dest" ]]; then
+    # A real directory (e.g. a copy-mode install): move it aside, never delete it.
+    local backup="${dest}.bak.$(date +%Y%m%d%H%M%S)"
+    mv "$dest" "$backup"
+    echo "Moved existing $dest to $backup"
+  fi
   ln -s "$src" "$dest"
   echo "Symlinked: $dest -> $src"
 }
@@ -98,7 +105,8 @@ do_copy() {
   mkdir -p "$dest/bin"
   for f in manifest.json Service.qml Session.qml Panel.qml \
             ChatView.qml ChatWindow.qml \
-            eca_bridge.bb eca_workspaces.bb eca_install.bb eca_setup.sh README.md bb.edn; do
+            eca_bridge.bb eca_workspaces.bb eca_notify.bb eca_diag.bb eca_install.bb eca_setup.sh \
+            pinned-versions.txt LICENSE README.md bb.edn; do
     [[ -f "$src/$f" ]] && install -m 0644 "$src/$f" "$dest/$f"
   done
   for f in test/run_tests.bb test/eca_workspaces_test.bb test/eca_bridge_test.bb; do
