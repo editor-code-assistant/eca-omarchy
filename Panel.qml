@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // ECA bar widget: a sparkles icon that lights up while ECA is working or waiting
@@ -17,9 +18,13 @@ Panel {
   readonly property var session: service ? service.session : null
 
   readonly property string iconGlyph: String.fromCodePoint(0xF0674) // nf-md-creation (sparkles)
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+
+  // Bar geometry (vertical bars on the left/right edge are supported).
+  readonly property bool vertical: bar ? bar.vertical : false
+  readonly property int barSize: bar ? bar.barSize : Style.bar.sizeHorizontal
 
   readonly property int running: service ? service.runningCount : 0
   readonly property int waiting: service ? service.approvalCount + service.questionCount : 0
@@ -55,8 +60,10 @@ Panel {
     return bits.join(" · ")
   }
 
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  // On a vertical bar the button spans the bar's thickness and is one icon
+  // slot tall; on a horizontal bar it is one slot wide and bar-high.
+  implicitWidth: root.vertical ? root.barSize : button.implicitWidth
+  implicitHeight: root.vertical ? button.implicitHeight : root.barSize
 
   BarIconButton {
     id: button

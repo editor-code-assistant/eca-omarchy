@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // The ECA chat UI, shared by the bar popup (Panel.qml) and the pop-out window
@@ -14,9 +15,9 @@ Item {
   id: view
 
   property var service: null
-  property color foreground: Color.foreground
-  property color urgent: Color.urgent
-  property color accent: Color.accent
+  property color foreground: Commons.Color.foreground
+  property color urgent: Commons.Color.urgent
+  property color accent: Commons.Color.accent
   property string fontFamily: Style.font.family
   property bool inWindow: false
   readonly property color dim: Qt.darker(foreground, 1.55)

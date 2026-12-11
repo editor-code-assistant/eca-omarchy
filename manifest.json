@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "editor-code-assistant.eca-omarchy",
   "name": "Editor Code Assistant",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "Oliver Marks",
   "license": "MIT",
   "homepage": "https://eca.dev/",
